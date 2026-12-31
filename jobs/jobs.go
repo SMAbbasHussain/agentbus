@@ -246,7 +246,7 @@ const (
 // for none (queue.Spec.AgentBox); a runner of 19 runs every such turn with no
 // wall. So a runner's wall report says in_place (queue.WallReport.InPlace), and
 // control hands a turn in the box in the folder as it is to no runner that
-// does not say it (queue's wallTake). A runner of 20 also makes its turns' calls
+// does not say it. A runner of 20 also makes its turns' calls
 // of a server on its own machine (localcall.go): an attempt's heartbeat answer
 // names them (local_calls), and the runner reads each and posts its answer; an
 // older one's next heartbeat ends such a call, with why. Control still takes
@@ -266,7 +266,7 @@ const (
 // whose home is its own never runs on the person's login (run's setUpAgentHome,
 // #852). One of 22 lends it, and reads a home that links the person's login file
 // as signed in, so control took no runner before 23. 24: a job
-// of a boxed scratch (queue.Spec.ScratchBoxed) runs in the box whatever it asks,
+// of a boxed scratch runs in the box whatever it asks,
 // a person's command too, in a wall started in its own folder, which lifts
 // srt's guard of git's names from the scratch (run.Request.BoxedScratch). One
 // of 23 would run that command with no box, and a turn with no box in a scratch
@@ -291,7 +291,15 @@ const (
 // copy (queue's turnRefusal, in Start), so a runner of 27 has no such check of its
 // own. A control of 26 has none at the start, so it must hand a runner of 27
 // nothing: it would run that job in the person's folder.
-const ProtocolVersion = 27
+// 28: a runner builds no box and reports no wall (#915). A control of 27 still
+// routes a boxed turn by that report, so it would hand a runner of 28 none, with
+// nothing said; it refuses the runner instead, which says to upgrade control first
+// and waits (runner's OldControlOf). A runner of 27 is still given every job: it
+// runs a turn that says no box with none, and keeps the limits of the tool for an
+// agent saved before 0.7.8 or with home person (MinProtocol stays 26). A runner of
+// 28 also reports its release (queue.Capabilities.Version). A control of 27 refuses
+// it before it reads that field, and no release spoke 28 without it.
+const ProtocolVersion = 28
 
 // MinProtocol is the oldest runner protocol control gives work. An older runner is
 // refused at its take and its sign-in, and its row says to update AgentBus there
@@ -372,6 +380,8 @@ type Server struct {
 	// to lose the turn in between: checked runs after the attempt check,
 	// storing right before the batch is stored.
 	checked, storing func()
+	// JoinCodes are the codes machines may join with (login.go).
+	JoinCodes Codes
 	// Logf writes one line to the service log for each runner that
 	// enrolls. Set before serving; nil: none.
 	Logf func(format string, args ...any)
@@ -1081,8 +1091,8 @@ func (s *Server) checkEnroll(b EnrollRequest) string {
 	if !speaks(b.Protocol) {
 		return protocolWhy
 	}
-	if b.Name == "" || len(b.Name) > 128 || b.Capacity < 0 || b.Capacity > MaxCapacity || len(b.Labels) > 64 {
-		return "name must be 1 to 128 bytes, capacity (ignored) 0 to 64, and at most 64 labels"
+	if b.Name == "" || len(b.Name) > MaxRunnerName || b.Capacity < 0 || b.Capacity > MaxCapacity || len(b.Labels) > 64 {
+		return "name must be 1 to " + strconv.Itoa(MaxRunnerName) + " bytes, capacity (ignored) 0 to 64, and at most 64 labels"
 	}
 	if msg := checkLabels(b.Labels); msg != "" {
 		return msg
@@ -1119,7 +1129,7 @@ func (s *Server) enrolled(rn queue.Runner, record bool) {
 		}
 	}
 	if record && s.cfg.Record != nil && rn.MachineID() != "" {
-		if _, err := s.cfg.Record.AppendOnce(event.Event{ID: queue.NewID("evt_"), Kind: event.RunnerEnrolled, Time: rn.Created, Runner: rn.MachineID()}); err != nil && s.Logf != nil {
+		if _, err := s.cfg.Record.AppendOnce(event.Event{ID: queue.NewID("evt_"), Kind: event.RunnerEnrolled, Time: rn.Created, Runner: rn.MachineID(), KeyID: rn.Key}); err != nil && s.Logf != nil {
 			s.Logf("store.error what=%s", event.RunnerEnrolled)
 		}
 	}
@@ -1152,6 +1162,10 @@ type TakeRequest struct {
 	// (its machine's turns at once); interactive, the person's
 	// own turns and the workspace jobs, which are not counted.
 	Lane queue.Lane `json:"lane"`
+	// Agents is the mark of the last TakenWork.Homes the runner got, 0 for none.
+	// Absent, from a runner that makes no home ahead (one of 0.7.8), it is told
+	// of none.
+	Agents *int64 `json:"agents,omitempty"`
 }
 
 // protocolWhy refuses a runner of another protocol version. A newer runner
@@ -1185,6 +1199,10 @@ type TakenWork struct {
 	Job        *queue.Job     `json:"job,omitempty"`
 	Attempt    *queue.Attempt `json:"attempt,omitempty"`
 	LeaseUntil *time.Time     `json:"lease_until,omitempty"`
+	// Agents, with no job: the saved agents changed since the mark the take
+	// named. This is the new mark, and Homes every home the runner makes ahead.
+	Agents *int64             `json:"agents,omitempty"`
+	Homes  []queue.WantedHome `json:"homes,omitempty"`
 }
 
 func (s *Server) take(w http.ResponseWriter, r *http.Request, rn queue.Runner) {
@@ -1245,6 +1263,17 @@ func (s *Server) take(w http.ResponseWriter, r *http.Request, rn queue.Runner) {
 			}
 			writeJSON(w, http.StatusOK, TakenWork{Job: &j, Attempt: &a, LeaseUntil: &a.LeaseUntil})
 			return
+		}
+		if b.Agents != nil {
+			mark, homes, err := s.cfg.Queue.WantedHomes(rn.Team, *b.Agents)
+			if err != nil {
+				s.internal(w)
+				return
+			}
+			if mark != *b.Agents {
+				writeJSON(w, http.StatusOK, TakenWork{Agents: &mark, Homes: homes})
+				return
+			}
 		}
 		select {
 		case <-notify:
