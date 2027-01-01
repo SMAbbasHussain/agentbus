@@ -55,12 +55,21 @@ changed.
 
 What the agent may do in AgentBus is up to the lines on its key. Each agent has
 one, made with it, and it takes nothing away unless you or its package say so. So
-an agent can manage AgentBus as you can, its saved agents, keys, secrets and
-machines included. One thing it never does: a turn cannot archive a session,
-whatever its key allows. To let it do less, narrow its key: send `policy` with
-`POST /api/v0/agents`, or change it later with `PATCH /api/v0/keys/{id}`. `GET
-/api/v0/keys` lists each agent's key by `agent`. For example,
-`{"forbid": [{"action": "permissions"}]}` keeps it from all of the above. The
+an agent from a general package (`claude`, `codex`, `agy`, `opencode`) manages
+AgentBus as you can, automations included. It can:
+
+- replace or remove any saved secret, and list their names, never a value;
+- add or remove any integration, with its token;
+- add or remove any tool, for every agent on control.
+
+Your machines, agents, automations and keys it cannot change: what it makes is
+its own, below its key. It never does more than the key that made it. One thing
+it never does: a turn cannot archive a session, whatever its key allows.
+
+To let it do less, narrow its key: send `policy` with `POST /api/v0/agents`, or
+change it later with `PATCH /api/v0/keys/{id}`. `GET /api/v0/keys` lists each
+agent's key by `agent`. `{"forbid": [{"action": "permissions"}]}` takes managing
+away, all of the above. The role packages bring that line or an allow list. The
 change holds from its next turn.
 
 A command has no mode. To run one in a folder, make a workspace of mode `direct`
@@ -165,6 +174,39 @@ either and work as before: their turns run where they did, and `needs_note` says
 when the package has come to need more. Make such an agent again from the
 package to have its needs. A turn of an agent with no needs,
 on a machine without the agent's program, ends failed and says how to install it.
+
+An agent can also say what a machine must have itself, in its own `needs`: the
+same list, with the same check, as a package's `needs.runner`. Set it when you
+make the agent, or with an edit (`PUT /api/v0/agents/{id}`). An edit that leaves
+`needs` out keeps them, and `[]` removes them. This works for any agent, made
+from someone else's package too. Its turns then run only on a machine that has
+all of `from.needs` and all of `needs`, by the same rule. To keep a daily
+automation's agent on the machine that is always on, label that machine and
+need the label:
+
+```sh
+# AGENTBUS is control's address, KEY an API key of yours
+curl -X PUT -H "Authorization: Bearer $KEY" \
+  "$AGENTBUS/api/v0/runners/<machine id>/labels/always-on"
+curl -X PUT -H "Authorization: Bearer $KEY" \
+  "$AGENTBUS/api/v0/agents/<agent id>" -d '{"name": "Nightly",
+  "harness": "claude", "access": "subscription", "model": "sonnet",
+  "needs": [{"name": "always-on", "how": "Runs on the office server only."}]}'
+```
+
+Send the agent's `name`, `harness`, `access` and `model` as they are now: an edit
+clears a model that is left out.
+
+A laptop that joins now and then never takes its turns, even when it is free,
+and a step of an automation that asks the agent waits for that machine. The
+name of a need is a label's name, so `always-on` works, and `how` is required,
+as in a package: `why` on the agent shows it.
+
+An edit that adds a need a session's machine lacks holds that session: its
+queued turns wait, and say why in `wait_why`, a new turn there is refused, and
+neither goes to another machine. A turn already running ends where it is. Remove
+the need, or give the machine the label, and the waiting turns run. What an agent
+with `needs` of its own needs is told only to a key that may read the agent.
 
 An agent's description is its role, up to 16 KiB. A Claude Code or
 Codex turn is told the whole role. OpenCode and Antigravity turns get no instructions (see Known
@@ -428,6 +470,33 @@ automations. Your root key sees all of them. To share, name the thing on the key
 - `forbid startTurn` on a session holds where another key shares it. In a key's
   own sessions it does nothing: name the agent there.
 - On a key that did not make the thing, such a line only narrows.
+
+**To let one key see all that another's tree holds,** put a line on the key that
+should see. `key_0123456789abcdef` is the id of Team A's key here. This auditor
+reads what Team A and every key below it made, and may
+change none of it:
+
+```json
+{"name": "auditor", "policy": {"allow": [{"action": "read", "on": "Tree::key_0123456789abcdef"}]}}
+```
+
+- `Tree::` takes one key's id, as `GET /api/v0/keys` lists it, and no name or `*`.
+  Anything else is refused as the line is saved.
+- It works with every level and action, in `forbid` and in `except` too.
+- The row of each key in the tree lists the auditor by its id (`seen_by`): each key
+  that holds an allow line on a tree the key is in, when that line gives it the
+  tree for at least one action it names. Forbid lines and things named in `except`
+  are not looked at, so a key whose other lines narrow or stop it is listed too.
+- Add `{"action": "stopTurn", "on": "Tree::key_0123456789abcdef"}` and it may stop a turn there,
+  and nothing more.
+- Only who sees that tree can give it. The keys below the auditor do not get it.
+- A list is all a key may do, here too. Add the other lines it needs. An agent
+  needs `{"action": "mcp"}`, with no `on`, for its tools.
+- Reading a key is at `permissions`, so `read` shows no keys. Add `listKeys` and
+  `getKey` on the tree for that. The list of automations holds those the key may
+  run, so it needs `runAutomation` there.
+- Whoever may ask an agent with such a line reads through it. Do not share it with
+  keys that see less.
 
 **An integration is used by a line too.** The action is `use` on `Integration::github`. Each call is
 also at a level: a clone or a fetch is `read`, a push or a new pull request is `write`, and a

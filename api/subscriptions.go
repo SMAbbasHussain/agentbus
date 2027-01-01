@@ -20,6 +20,7 @@ package api
 import (
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -63,7 +64,7 @@ type PlanReading struct {
 	ResetsAt      *time.Time `json:"resets_at,omitempty" doc:"When the window resets, as the vendor says."`
 	Status        string     `json:"status,omitempty" doc:"The vendor's own word for the window, such as allowed or rejected (claude)."`
 	ReadAt        time.Time  `json:"read_at" doc:"When it was read. A reading is stored when it changes, and again every 10 minutes at most while calls keep it the same, so an older one means no call used the plan since. agy's is also read by each runner's probe (agy usage), so it stays recent while that runner runs."`
-	Runner        string     `json:"runner,omitempty" doc:"The machine, by its id (con_ and 16 hex digits), whose turn's reply, or whose runner's probe of the tool's status command (agy usage), it was read from. A reading stored before 0.7.1 names the runner's sign-in id (run_...) as it was stored. Two machines on one account show one reading, the latest, under the runner that read it."`
+	Runner        string     `json:"runner,omitempty" doc:"The machine, by its id (con_ and 16 hex digits), whose turn's reply, or whose runner's probe of the tool's status command (agy usage), it was read from. A key with a line on a tree (Tree::) gets no reading of a machine it may not list, unless its own turn runs there. A reading stored before 0.7.1 names the runner's sign-in id (run_...) as it was stored. Two machines on one account show one reading, the latest, under the runner that read it."`
 }
 
 // PlanUsageList is GET /api/v0/plan-usage: the plan usage of
@@ -179,7 +180,7 @@ func (a *API) listSubscriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := SubscriptionList{Subscriptions: []SubscriptionState{}}
-	plans := a.planUsage()
+	plans := a.planUsage(callerOf(r))
 	for _, h := range a.planHarnesses() {
 		s := SubscriptionState{Harness: h}
 		s.Usage = usageOf(plans, h)
@@ -224,7 +225,7 @@ func (a *API) listPlanUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := PlanUsageList{Subscriptions: []SubscriptionUsage{}}
-	plans := a.planUsage()
+	plans := a.planUsage(callerOf(r))
 	for _, h := range a.planHarnesses() {
 		u := usageOf(plans, h)
 		if u == nil {
@@ -235,9 +236,10 @@ func (a *API) listPlanUsage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// planUsage is the latest plan.usage per vendor, subscription and window.
+// planUsage is the latest plan.usage per vendor, subscription and window, of those read on
+// a machine there for c.
 // A record that cannot be read shows no usage: the listing still answers.
-func (a *API) planUsage() []event.Event {
+func (a *API) planUsage(c *caller) []event.Event {
 	if a.cfg.Store == nil {
 		return nil
 	}
@@ -245,7 +247,11 @@ func (a *API) planUsage() []event.Event {
 	if err != nil {
 		return nil
 	}
-	return evs
+	view, err := a.machinesFor(c, "listRunners")
+	if err != nil {
+		return nil
+	}
+	return slices.DeleteFunc(evs, func(e event.Event) bool { return e.Plan.Runner != "" && !view.tells(e.Plan.Runner) })
 }
 
 // usageOf is harness's readings among plans of turns on the tool's own login,

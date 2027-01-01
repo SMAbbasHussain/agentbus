@@ -15,7 +15,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/staysup/agentbus/event"
@@ -24,6 +26,7 @@ import (
 // RunnerRemovedError: a job for a session whose machine was removed.
 type RunnerRemovedError struct {
 	Machine string // the removed machine's name
+	ID      string // and its id
 }
 
 func (e *RunnerRemovedError) Error() string { return RunnerRemovedWhy(e.Machine) }
@@ -34,6 +37,29 @@ func RunnerRemovedWhy(machine string) string {
 	return event.Named("the machine "+strconv.Quote(machine), "a machine", func(machine string) string {
 		return "this session belongs to " + machine + ", which was removed, so the session takes no more turns; start a new session"
 	})
+}
+
+// askerRemoved is why a result is not delivered to a session whose machine was removed.
+func askerRemoved(machine string) string {
+	return "the asking session's machine " + strconv.Quote(machine) + " was removed"
+}
+
+// removedNamed are the words of RunnerRemovedWhy and askerRemoved that name the machine.
+var removedNamed = regexp.MustCompile(`belongs to the machine "(?:[^"\\]|\\.)*", which was removed|the asking session's machine "(?:[^"\\]|\\.)*" was removed`)
+
+// NamesRemoved says text, a reason as it was kept, names a machine that was removed.
+func NamesRemoved(text string) bool {
+	return strings.Contains(text, "was removed") && removedNamed.MatchString(text)
+}
+
+// UnnamedRemoved is the reason text gives when it names such a machine (NamesRemoved),
+// without the name, for a reader who may not know the machine. The reason's own words come
+// before the name, so the first match is theirs, whatever the name holds.
+func UnnamedRemoved(text string) string {
+	if strings.HasPrefix(removedNamed.FindString(text), "the asking session's machine ") {
+		return "the asking session's machine was removed"
+	}
+	return "this session belongs to a machine, which was removed, so the session takes no more turns; start a new session"
 }
 
 // folderKind says a job of kind is a folder job (folderKinds).

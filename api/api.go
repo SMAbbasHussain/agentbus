@@ -612,6 +612,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 		unaskedView(name)
 		status, v = http.StatusInternalServerError, Error{Error: "this answer was not checked for who reads it, so it is not sent"}
 	}
+	if t, ok := w.(telling); ok {
+		v = t.r.tell(v)
+		if t.r.c.failed() != nil {
+			status, v = http.StatusInternalServerError, Error{Error: "internal"}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -705,7 +711,7 @@ type Session struct {
 	// here with no help from the queue.
 	// Runner is the machine a session with no folder belongs to, from the
 	// queue (scratchRunners). A workspace names its own.
-	Runner string `json:"runner,omitempty" doc:"For a session with no folder: the machine it runs on, by its id (con_ and 16 hex digits), as GET /api/v0/runners names it. The runner that started its first turn; absent until then. Absent for a session on a folder, whose workspace names its machine."`
+	Runner string `json:"runner,omitempty" names:"machine,leave" doc:"For a session with no folder: the machine it runs on, by its id (con_ and 16 hex digits), as GET /api/v0/runners names it. The runner that started its first turn; absent until then. Absent for a session on a folder, whose workspace names its machine."`
 	// State is the session's latest turn's state, read when the session is
 	// read (sessionStates). A session stores no state of its own (his rule,
 	// 0.6.14): one owner, the turn, so the view cannot drift from it.
@@ -839,9 +845,9 @@ func (a *API) sessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kept := snap.Sessions
-	origins, rows := make([]**event.Origin, len(kept)), make([]*Session, len(kept))
+	rows := make([]*Session, len(kept))
 	for i := range kept {
-		origins[i], rows[i] = &kept[i].Origin, &kept[i]
+		rows[i] = &kept[i]
 	}
 	if err := a.sessionWhys(c, rows); err != nil {
 		a.internal(w)
@@ -855,7 +861,7 @@ func (a *API) sessions(w http.ResponseWriter, r *http.Request) {
 		a.internal(w)
 		return
 	}
-	if err := a.withTitles(c, origins); err != nil {
+	if err := a.withOrigins(c, originsOfSessions(rows)); err != nil {
 		a.internal(w)
 		return
 	}
@@ -1003,12 +1009,24 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// keyAgain is c, a stream's caller, as its key is now: c itself when nothing
+// keyAgain is keyNow, and, for lines that name a tree, one that reads the keys again: whose
+// tree a line gives hangs on keys above and below, which end with no change of c's own.
+func (a *API) keyAgain(r *http.Request, c *caller) (*caller, bool) {
+	now, ok := a.keyNow(r, c)
+	if ok && now.namesTree() {
+		fresh := *now
+		fresh.sight = a.newSight()
+		now = &fresh
+	}
+	return now, ok
+}
+
+// keyNow is c, a stream's caller, as its key is now: c itself when nothing
 // changed, one with the new lines when they did, and false when the key, or one
 // above it, has ended, or its lines let it open this stream no more. A turn's
 // token is asked as the door asks it: false once the turn has ended. The turn
 // keeps the lines it started with, so it is c itself until then.
-func (a *API) keyAgain(r *http.Request, c *caller) (*caller, bool) {
+func (a *API) keyNow(r *http.Request, c *caller) (*caller, bool) {
 	if c.Turn != "" {
 		_, ok := a.authorized(r)
 		return c, ok

@@ -58,6 +58,9 @@ const (
 	// atRun: {id} is a run of an automation. It is of no session: the door
 	// asks about its automation.
 	atRun
+	// atMachine: the route lists machines, or reads the one {id} names. The handler keeps
+	// those the caller's lines let it read (runnersFor).
+	atMachine
 )
 
 // callerKey carries a request's caller from the door to its handler.
@@ -326,7 +329,10 @@ func (a *API) recordRefusal(c *caller, ask question, d policy.Decision, tool str
 // type). Only discovery: the route decides each call.
 func (c *caller) lists(rt *route) bool {
 	of := object{}
-	if rt.res != "" {
+	switch {
+	case rt.at == atMachine:
+		of = every(policy.Machine)
+	case rt.res != "":
 		of = every(rt.res)
 	}
 	return c.keeps(rt.asks(), of)
@@ -604,7 +610,7 @@ func (a *API) askOf(w http.ResponseWriter, r *http.Request, rt *route, id string
 			case err != nil:
 				return failed(err)
 			case asked:
-				ask.of = making(policy.Session, s)
+				ask.of = c.ownSession(s)
 				return ask, true
 			}
 		}
@@ -637,6 +643,10 @@ func (a *API) askOf(w http.ResponseWriter, r *http.Request, rt *route, id string
 		default: // as one the caller does not see
 			ask.of = absent(policy.Automation, id)
 		}
+		return ask, true
+	case atMachine:
+		// Of one by its id the handler asks again: one that its lines leave out is not there.
+		ask.of = every(policy.Machine)
 		return ask, true
 	case atSessionQuery:
 		if q := r.URL.Query(); q.Has("session") {

@@ -98,11 +98,55 @@ key alone, and it reaches one step:
 - When the maker's key is revoked, its agents' keys end with it and they take no
   new turn. One that still finishes sees what it saw.
 
-**So no agent sees the whole organisation, or its whole team.** An agent made to
-watch others, such as an auditor, reads only what the key that made it made
-itself. Make it with the key whose work it should read. An automation acts with
-the key that added it, so one added with the root key or a team's key lists all
-below that key. The agents its steps ask still read with their own keys.
+**A line on a tree lets a key see more.** `allow read on Tree::<key id>`, on the key
+that should see, shows it the whole tree of that key: what it and every key
+below it made, and will make. Without such a line no agent sees the whole
+organisation, or its whole team.
+
+- The line gives what its action names and nothing else. With `read` a key reads
+  all of it and can send, stop or change nothing there.
+- Nobody gives more than they see. The line counts only while the key directly
+  above sees that whole tree, by its place or by such a line of its own, and so
+  on up to the root key. It is asked at each request. When the sight above ends,
+  or the named key is revoked, this one's ends too.
+- It holds for that one key. The keys below it do not get it, and an agent's key
+  does not get it from its maker.
+- It takes a key's id and nothing else, in `on` and in `except`, of an `allow` and a
+  `forbid` alike. Two keys may have one name; an id is one key's. An id of no live
+  key gives nothing, and the save says so.
+- It gives nobody another's keys, agents, automations or timers to change. Those
+  are changed with a key they belong to, or one above it. Machines are the
+  exception: see below.
+- A key's own row lists who was given sight over it (`seen_by`), by their ids: each
+  key that holds an allow line on a tree this key is in, when that line gives it
+  the tree for at least one action it names. Forbid lines and things named in
+  `except` are not looked at. So the list may hold a key whose other lines narrow
+  or stop what it reads. It goes by the lines as they are now.
+- A turn that runs keeps the lines it started with, these too, until it ends. So
+  a turn of a key that was just taken off that list may still read. To end its
+  sight at once, stop the turn or revoke its key.
+- Machines follow it. One that a key's own list leaves out is, for that key, not
+  there: no answer names it, counts it, or finds it by its name, its id or a
+  folder. A turn, a session, a workspace or an event the key does read is told
+  without the machine, and so is the refusal for a machine that was removed. Why a
+  turn failed for another reason, such as a tool that is not logged in there, is
+  read with the turn as it was written, and can name the machine.
+- A turn may be told the id and the name of the machine it runs on, though its key
+  may not list that machine. This is on purpose: the agent runs there and can read
+  both for itself.
+- A key that may change a machine is answered with that machine's row, its name
+  too, though it may not list it.
+- But for these two, a key that may list no machine at all is told the name of
+  none, and may still use one it can name. If it has a line on a tree, it is
+  told the id of none either. With no such line it is told the ids on what it
+  reads, as before.
+
+**Whoever may ask an agent reads through it.** An agent with such a line answers
+with what it can see, whoever asks. So do not share it with keys that see less.
+
+An automation acts with the key that added it, so one added with the root key or
+a team's key lists all below that key. The agents its steps ask still read with
+their own keys.
 
 **Of a key it does not see, a key is told the id at most.** Its own row lists the
 ids of the keys above it, and a refusal by one of their lines names that key by
@@ -115,19 +159,29 @@ is its own on the whole control, so making one with a name that is taken is
 refused. So is an idempotency key that is used. A key's name is not its own: two
 keys may have one, and nothing says so.
 
-**A key shares by a line.** An allow line with an `on`, on the key that made the
+**A session you read may hold work you do not see.** The result of an agent's own
+work is delivered into it, or such work asks for a turn there. The row and the
+events say that it was asked for, or is a result. They do not name the session,
+the turn, the agent or the run it came from. What the turn was told in its prompt
+is the session's own content, and you read it with the session.
+
+**A key shares by a line.** An allow line with an `on` that is no tree, on the key that made the
 thing, shows it to every key below that one, for the action it names. A line
 with no `on` shares nothing. It never gives a right that another line refuses.
 
 **A machine belongs to the key it joined with,** and to every key above that
-one. Only those may remove it, set its labels or its turns at once, or make a
-join code for it, and their lines must allow that too. Another key is refused,
-an agent of the same key too. Every key may still read the list of machines and
-run work on each of them. No line shares a machine yet. A machine with no key
-recorded, from before 0.8, is the first key's.
+one. Only those, and a key with a line on a tree the machine is in, may remove
+it, set its labels or its turns at once, or make a join code for it. Their lines
+must allow that too. Another key is refused, an agent of the same key too. So
+`permissions on Tree::<key>` hands over the care of that key's machines, and
+`read` changes none. To take a machine over by a join code, a key also needs
+`approveMachine` with no `on`. The machine is then that key's. Every key whose
+lines let it read with no `on` still reads the list of machines and runs work on
+each of them. No line names one machine yet. A machine with no key recorded,
+from before 0.8, is the first key's.
 
 What sight does not hold yet: reading machines, and their folders, integrations,
-settings, the names of secrets, plan usage, and a workspace no session works in.
+tools, settings, the names of secrets, plan usage, and a workspace no session works in.
 Lines alone decide those. Two keys whose
 agents run on one machine still share that machine: see below what an agent can
 reach there.
@@ -172,14 +226,41 @@ works in a folder of yours, or in a scratch when its session has no folder.
 | See and check the folders of a machine | yes | yes | no |
 | Change agents, secrets and its own key's machines, and list the names of secrets | yes | yes | yes |
 | Add or remove an integration | yes | yes | yes |
+| Add or remove a tool | yes | yes | yes |
 | Make and revoke keys | yes | yes | yes |
 | Archive a session, which removes its files | yes | no (a guard: it acts as you) | no |
 
 **The lines on its key take a "yes" away.** `forbid permissions` takes the
-changes to agents, secrets, machines, integrations and keys. The four general
-packages (Claude, Codex, Antigravity and OpenCode) bring that line. To keep an
+changes to agents, secrets, machines, integrations, tools and keys. To keep an
 agent from the sessions a key above shares, forbid them, such as `forbid read on
 Session::s_plan`.
+
+**An agent from a general package manages AgentBus as its maker may,**
+automations included: the general packages (Claude, Codex, Antigravity and
+OpenCode) bring no lines. Reviewer, Designer, Builder and Demo Recorder bring
+`forbid permissions`; Steward and Gap Scout an allow list. Such an agent can
+change these, whoever made them:
+
+- **Saved secrets:** replace or remove any, and list their names. It never reads
+  a value. Lines alone decide secrets, so this holds for every secret on
+  control, not only its maker's.
+- **Integrations:** add and remove any. Removing one removes its token.
+- **Tools:** add and remove any, those every install serves too, such as
+  `ask_agent`. All agents on control use the same tools. So it can take a tool
+  from all of them, or put another with other words in its place, which they then
+  read. A tool it adds does no more than the key of the agent that calls it may.
+- **Machines, agents, automations and keys:** none of its maker's. It can make
+  its own (a machine's join code, an agent, an automation, a key, a cockpit
+  sign-in code for its own key), and they are below its key. A key it makes
+  outlives the turn.
+
+It never does more than its maker: a line on the maker's key holds for it too.
+`api/generalpackages_test.go` holds each of these.
+
+**To take managing away,** put `forbid permissions` on the agent's key: send
+`policy` with `POST /api/v0/agents`, or later `PATCH /api/v0/keys/{id}`, the
+`key_id` of `GET /api/v0/agents/{id}`. An agent made before 0.8.2 keeps the lines
+it has.
 
 **An agent can ask a stronger agent.** A turn acts with the key of the agent that
 runs it, not of the one that asked. So an agent whose key is narrow, but may
@@ -187,7 +268,13 @@ start one whose key is wide, can have that one do what it may not, such as make 
 key. To stop it, forbid the start: `forbid startTurn on Agent::**`, except
 the agents it may ask.
 
-A turn never gets an API key from AgentBus. It gets a token of its own.
+**A turn is given a token of its own, never an API key.** But one that may make
+keys gets the value of each key it makes. That key is below its agent's, so it
+may do no more. It works from anywhere that reaches control, and goes on working
+after the turn ends, until it is revoked, or the agent is removed or a key above
+it revoked. `GET /api/v0/keys` lists it. To keep an agent from making keys, put
+`forbid createKey` on its key, or `forbid permissions`. That stops no key it has
+made: revoke that one, `DELETE /api/v0/keys/{id}`.
 
 **What a policy is not.** It decides what goes through AgentBus's API. It does
 not hold an agent's own processes. A line on `box`, from before 0.8, is kept

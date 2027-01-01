@@ -15,6 +15,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -51,6 +52,10 @@ type eventReader struct {
 	// reach the folders the caller may be told of, once asked.
 	inside map[string][]string
 	reach  *machineReach
+	// view is the machines there for the caller, once asked.
+	view *machineView
+	// in is the session of the event being told, "" for none.
+	in string
 	// sent are the fields shows changed, by their JSON names: a text or a list as it
 	// is told, nil for one left out.
 	sent map[string]any
@@ -71,21 +76,23 @@ func (r *eventReader) serves(data []byte) (out []byte, ok bool) {
 		return data, true
 	}
 	var of struct {
-		Session string     `json:"session"`
-		Kind    event.Kind `json:"kind"`
+		Session    string     `json:"session"`
+		JobSession string     `json:"job_session"`
+		Kind       event.Kind `json:"kind"`
 		keysTold
 	}
 	if json.Unmarshal(data, &of) != nil {
 		return nil, false
 	}
 	var e event.Event
+	r.in = cmp.Or(of.Session, of.JobSession)
 	if of.Session != "" && of.Kind != event.SessionCreated {
 		// The session's, whole, but for who did it (hideBy) and the keys it names
 		// (hideKeys): read only when it may say so.
 		if !r.session(of.Session) {
 			return nil, false
 		}
-		if !bytes.Contains(data, []byte(`"by":`)) && r.readsAll(of.keysTold) {
+		if !bytes.Contains(data, []byte(`"by":`)) && !r.mayNameMachine(data) && r.readsAll(of.keysTold) {
 			return data, true
 		}
 		if json.Unmarshal(data, &e) != nil {
@@ -94,6 +101,7 @@ func (r *eventReader) serves(data []byte) (out []byte, ok bool) {
 		clear(r.sent)
 		r.hideBy(reflect.ValueOf(&e), "")
 		r.hideKeys(&e)
+		r.hideRemoved(&e)
 		return r.resend(data)
 	}
 	if json.Unmarshal(data, &e) != nil {
@@ -113,38 +121,38 @@ func (r *eventReader) serves(data []byte) (out []byte, ok bool) {
 		if text := r.reason(e.Error, r.keptOf(&e)); text != e.Error {
 			r.sent["error"] = text
 		}
+	} else {
+		r.hideRemoved(&e)
 	}
 	return r.resend(data)
 }
 
-// keysTold are the keys an event of a turn names beside its by: the one that asked for the
-// turn, on the event and in from, and the one that sent a message it was given.
+// keysTold is who an event of a turn names beside its by: the key that asked for the turn,
+// where the work came from, and who sent a message it was given.
 type keysTold struct {
-	KeyID string `json:"key_id"`
-	From  struct {
-		KeyID string `json:"key_id"`
-	} `json:"from"`
-	Added []struct {
-		From struct {
-			KeyID string `json:"key_id"`
-		} `json:"from"`
+	KeyID  string        `json:"key_id"`
+	Origin *event.Origin `json:"origin"`
+	From   *event.Caller `json:"from"`
+	Added  []struct {
+		From *event.By `json:"from"`
 	} `json:"added"`
 }
 
 func (r *eventReader) readsAll(k keysTold) bool {
 	for _, a := range k.Added {
-		if !r.tellsKey(a.From.KeyID) {
+		if a.From != nil && (!r.tellsKey(a.From.KeyID) || r.hidesWork(a.From.Session, a.From.Turn, r.in)) {
 			return false
 		}
 	}
-	return r.tellsKey(k.KeyID) && r.tellsKey(k.From.KeyID)
+	return r.tellsKey(k.KeyID) && (k.From == nil || r.tellsKey(k.From.KeyID)) &&
+		r.originTold(k.Origin, r.in) == k.Origin && r.callerTold(k.From, r.in) == k.From
 }
 
 // tellsKey says the caller may be told of key id, its own too, or that there is none.
 func (r *eventReader) tellsKey(id string) bool { return id == "" || r.names("key", id, "") }
 
 // hideKeys takes out of e each key of keysTold the caller may not read: its id, its name
-// and its sign-in. That a person asked stays.
+// and its sign-in, and the work an added message came from. That a person asked stays.
 func (r *eventReader) hideKeys(e *event.Event) {
 	leave := func(paths ...string) {
 		for _, p := range paths {
@@ -155,9 +163,19 @@ func (r *eventReader) hideKeys(e *event.Event) {
 		leave("key_id", "key_name", "signin")
 	}
 	if e.From != nil && !r.tellsKey(e.From.KeyID) {
-		leave("from.key_id", "from.key_name")
+		leave("from.key_id", "from.key_name") // a person's, so nothing else of from is left out
+	}
+	if _, cut := r.sent["origin"]; cut && e.IdempotencyKey != "" {
+		leave("idempotency_key") // AgentBus makes it of the ids in origin
 	}
 	for i := range e.Added {
+		if by := e.Added[i].From; by != nil && r.hidesWork(by.Session, by.Turn, r.in) {
+			by.Session, by.Turn = "", ""
+			if by.Agent != "" && !r.agent(by.Agent) {
+				by.Agent = ""
+			}
+			r.sent["added"] = e.Added
+		}
 		if by := e.Added[i].From; by != nil && !r.tellsKey(by.KeyID) {
 			by.KeyID, by.KeyName, by.SignIn = "", "", ""
 			r.sent["added"] = e.Added
@@ -272,21 +290,28 @@ var eventGuards = map[event.Kind]eventGuard{
 
 	// It names the key the machine was born with, left out as any key is.
 	event.RunnerEnrolled: func(r *eventReader, e *event.Event) bool {
-		return r.may("listRunners", object{}) && r.shows(e, "getTurn")
+		return byMachine(r, e) && r.shows(e, "getTurn")
 	},
-	event.RunnerGone:         asks("listRunners", object{}),
-	event.RunnerBack:         asks("listRunners", object{}),
-	event.RunnerAsked:        asks("listRunners", object{}),
-	event.RunnerDeclined:     asks("listRunners", object{}),
-	event.RunnerReported:     asks("listRunners", object{}),
-	event.RunnerRemoved:      asks("listRunners", object{}),
-	event.RunnerLabelSet:     asks("listRunners", object{}), // as the machine's row does
-	event.RunnerLabelRemoved: asks("listRunners", object{}),
+	event.RunnerGone:         byMachine,
+	event.RunnerBack:         byMachine,
+	event.RunnerAsked:        byMachine,
+	event.RunnerDeclined:     byMachine,
+	event.RunnerReported:     byMachine,
+	event.RunnerRemoved:      byMachine,
+	event.RunnerLabelSet:     byMachine, // as the machine's row does
+	event.RunnerLabelRemoved: byMachine,
 	event.FolderRegistered: func(r *eventReader, e *event.Event) bool {
 		reach, err := r.c.limits.machines(r.a)
-		return err == nil && r.may("listFolders", object{}) && reach.folder(e.Machine, e.FolderRef)
+		return err == nil && r.may("listFolders", object{}) && r.may("listFolders", r.c.readMachine(ids.MachineID(e.Machine))) && reach.folder(e.Machine, e.FolderRef)
 	},
-	event.PlanUsage:             asks("listPlanUsage", object{}),
+	event.PlanUsage: func(r *eventReader, e *event.Event) bool {
+		if e.Plan != nil && e.Plan.Runner != "" {
+			if view, err := r.a.machinesFor(r.c, "listRunners"); err != nil || !view.tells(e.Plan.Runner) {
+				return false
+			}
+		}
+		return r.may("listPlanUsage", object{})
+	},
 	event.SubscriptionConnected: asks("listSubscriptions", object{}),
 	event.SubscriptionFailed:    asks("listSubscriptions", object{}),
 
@@ -391,6 +416,11 @@ func asks(action string, of object) eventGuard {
 	return func(r *eventReader, _ *event.Event) bool { return r.may(action, of) }
 }
 
+// byMachine asks as GET /api/v0/runners does of the machine.
+func byMachine(r *eventReader, e *event.Event) bool {
+	return r.may("listRunners", r.c.readMachine(ids.MachineID(e.Runner)))
+}
+
 func byKey(r *eventReader, e *event.Event) bool { return r.key(e.KeyID, e.KeyName) }
 
 // byIntegration asks for the version of a secret too, which the integration
@@ -432,13 +462,11 @@ func byOn(r *eventReader, e *event.Event) bool {
 // one that starts an automation, by its id, whoever reads that; one that names neither is
 // its key's.
 func (r *eventReader) on(session, key string, automation ids.AutomationID) bool {
-	if !r.c.keepsIn("listOns", session) {
-		return false
+	of := r.c.session(session)
+	if session == "" {
+		of = r.c.ofKey(key, automation != "")
 	}
-	if automation != "" {
-		return r.c.readsAdded(automation)
-	}
-	return session != "" || r.c.ownsKey(key)
+	return r.may("listOns", of) && (automation == "" || r.c.readsAdded(automation))
 }
 
 // onOwner is the key an on asks with and the id of the automation it starts, which are
@@ -465,11 +493,19 @@ func (r *eventReader) onOwner(id string) (onOwner, error) {
 
 // ran says the caller reads the automation run was of.
 func (r *eventReader) ran(run string) bool {
-	id := r.ranOf[run]
-	if of := r.start(run); id == "" && of != nil {
-		id = of.ID
-	}
+	id := r.ranBy(run)
 	return id != "" && r.c.readsAdded(id)
+}
+
+// ranBy is the automation run was of, "" when that is not known.
+func (r *eventReader) ranBy(run string) ids.AutomationID {
+	if id := r.ranOf[run]; id != "" {
+		return id
+	}
+	if of := r.start(run); of != nil {
+		return of.ID
+	}
+	return ""
 }
 
 func byAutomation(action string) eventGuard {
@@ -523,9 +559,14 @@ func (r *eventReader) start(run string) *event.Automation {
 	return of
 }
 
+// sessionOf is the session of turn id, "" for one that is not there.
+func (r *eventReader) sessionOf(id string) string {
+	return found(r.turns, id, func(id string) (string, error) { return r.a.sessionOfTurn(id, "") })
+}
+
 // turn says the caller may do action in the session of turn id.
 func (r *eventReader) turn(action, id string) bool {
-	session := found(r.turns, id, func(id string) (string, error) { return r.a.sessionOfTurn(id, "") })
+	session := r.sessionOf(id)
 	return session != "" && r.c.keepsIn(action, session)
 }
 

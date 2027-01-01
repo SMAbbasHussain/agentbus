@@ -40,7 +40,7 @@ type SecretNeedNow struct {
 	How   string `json:"how" doc:"How a person gets the secret, in the package's own words."`
 	Short string `json:"short,omitempty" doc:"What the person does, in a few words, such as Create a fine-grained token: a screen shows it in place of how. Plain text, at most 80 characters. Absent: the package has none."`
 	URL   string `json:"url,omitempty" doc:"The page where the person does it, https, in plain ASCII, at most 512 bytes, with no name or password in it. Absent: the package names none."`
-	Met   *bool  `json:"met,omitempty" doc:"The integration is added and has a secret its calls can use. Absent for a caller who may not know which secrets are set, one whose key forbids permissions, as a general package's agent's does."`
+	Met   *bool  `json:"met,omitempty" doc:"The integration is added and has a secret its calls can use. Absent for a caller who may not know which secrets are set, one whose key forbids permissions."`
 }
 
 // RunnerNeedNow is one runner need of a package as it stands.
@@ -91,11 +91,11 @@ func (a *API) needsNow(c *caller, p packages.Package, rec *integration.Record, f
 		case err != nil:
 			why = "the runners' reports could not be read, so whether one has " + n.Runner[0].What() + " is not known; try again"
 		case first < 0:
-			if why = queue.NotRunning(n.Runner, on.all, on.now, seesMachines(c)); why == "" {
+			if why = queue.NotRunning(n.Runner, on.all, on.now, listsMachines(c)); why == "" {
 				why = "no connected machine has all of " + needs.What(n.Runner) + "; one machine must"
 			}
 		default:
-			why = on.lacks(n.Runner[first], seesMachines(c))
+			why = on.lacks(n.Runner[first], listsMachines(c))
 		}
 	}
 	if p.Needs == nil {
@@ -104,16 +104,32 @@ func (a *API) needsNow(c *caller, p packages.Package, rec *integration.Record, f
 	return now, why
 }
 
+// heldTo is all a saved agent's turns are held to, its package's needs as it
+// keeps them and its own, in the one list the queue places them by
+// (needs.Join), before its harness is added (queue.NeedsOf).
+func heldTo(ag agents.Agent) []needs.RunnerNeed {
+	var from []needs.RunnerNeed
+	if ag.From != nil {
+		from = ag.From.Needs
+	}
+	return needs.Join(from, ag.Needs)
+}
+
+// agentNeeds is what the queue places ag's turns by.
+func agentNeeds(ag agents.Agent) queue.AgentNeeds {
+	return queue.AgentNeeds{From: ag.From, Own: ag.Needs}
+}
+
 // needsOfAgent is what a saved agent needs of a machine, by what it keeps of
-// its package as it was made. One that keeps nothing is held to nothing: it
-// shows whether the names its package in this release needs are there, as
-// before, and note says what else the package has come to need.
+// its package as it was made, and its own needs. One that keeps nothing is held
+// to nothing: it shows whether the names its package in this release needs are
+// there, as before, and note says what else the package has come to need.
 func (a *API) needsOfAgent(ag agents.Agent) (list []needs.RunnerNeed, note string) {
+	if held := heldTo(ag); len(held) > 0 {
+		return queue.NeedsOf(held, ag.Harness), ""
+	}
 	if ag.From == nil {
 		return nil, ""
-	}
-	if len(ag.From.Needs) > 0 {
-		return queue.NeedsOf(ag.From.Needs, ag.Harness), ""
 	}
 	p := a.cfg.Packages.MadeFrom(ag.From)
 	if p.Needs == nil {
@@ -142,16 +158,25 @@ func (a *API) needsOfAgent(ag agents.Agent) (list []needs.RunnerNeed, note strin
 	return list, note
 }
 
-// needsWhy is why no machine can run the turn c asked for, or the session c opens, when that is what err
-// says and c may read the agent: with the agent and the machine named when c may
-// list the machines too. "" for err's own words, which are for anybody. An answer
+// needsWhy is why no machine there for c can run the turn c asked for, or the session c
+// opens, when that is what err says: with what is needed when c may read the agent, and
+// with the agent and the machine named when c may list that machine too. "" for err's own
+// words, which are for anybody. An answer
 // that goes into the record has those: others read it there.
 func (a *API) needsWhy(c *caller, err error) string {
 	var unmet *queue.NeedsError
-	if !errors.As(err, &unmet) || !a.seesAgent(c, unmet.Agent()) {
+	if !errors.As(err, &unmet) || c.saved {
 		return ""
 	}
-	if !seesMachines(c) {
+	v, failed := a.machinesFor(c, "listRunners")
+	if failed != nil {
+		return ""
+	}
+	unmet = unmet.For(v.has, v.names)
+	if !a.seesAgent(c, unmet.Agent()) {
+		return unmet.Error()
+	}
+	if on := unmet.Machine(); on != "" && !v.names(on) || !listsMachines(c) {
 		return unmet.Unnamed()
 	}
 	return unmet.Named()
@@ -166,15 +191,17 @@ type MachineRefusal struct {
 // cannotRunOn is each machine ag cannot run on, for c to read, who may read ag. A
 // key that may not list the machines is told none.
 func cannotRunOn(c *caller, ag agents.Agent, found func() (machinesNow, error)) (out []MachineRefusal) {
-	if ag.From == nil || len(ag.From.Needs) == 0 || !seesMachines(c) {
+	if len(heldTo(ag)) == 0 || !listsMachines(c) {
 		return nil
 	}
 	on, err := found()
 	if err != nil {
 		return nil // why says that they could not be read (needsNow)
 	}
-	for _, no := range queue.MachineRefusals(AgentSpec(ag), ag.From, on.all, on.now) {
-		out = append(out, MachineRefusal{Machine: no.Machine(), Why: no.Named()})
+	for _, no := range queue.MachineRefusals(AgentSpec(ag), agentNeeds(ag), on.all, on.now) {
+		if on.names(no.Machine()) {
+			out = append(out, MachineRefusal{Machine: no.Machine(), Why: no.For(on.has, on.names).Named()})
+		}
 	}
 	return out
 }
@@ -188,11 +215,11 @@ func (a *API) mayOpenOn(w http.ResponseWriter, c *caller, ag agents.Agent, at st
 	}
 	spec := AgentSpec(ag)
 	placeOn(&spec, at, owner)
-	err := a.cfg.Queue.PlaceRefusal(queue.DefaultTeam, spec, ag.From)
+	err := a.cfg.Queue.PlaceRefusal(queue.DefaultTeam, spec, agentNeeds(ag))
 	if err == nil {
 		return true
 	}
-	if why, code := queue.Refused(err); why != "" {
+	if why, code := a.whyRefused(c, err); why != "" {
 		writeError(w, code, firstNonEmpty(a.needsWhy(c, err), why))
 	} else {
 		a.internal(w)
@@ -211,10 +238,6 @@ func (a *API) seesAgent(c *caller, id ids.AgentID) bool {
 	return err == nil && (c.keeps("getAgent", c.agent(id)) || c.keeps("listAgents", c.agent(id)))
 }
 
-// seesMachines says c may list the machines, so an answer about something else may
-// say a machine's name and what is on it, but for one that goes into the record.
-func seesMachines(c *caller) bool { return !c.saved && c.keeps("listRunners", object{}) }
-
 // turnNeeds is what all the turns of an agent made from p need, on the harness
 // p gives it. known is false while its maker picks the harness, so which of those
 // p lists it needs is not known yet. A package of another kind needs all it lists.
@@ -229,14 +252,16 @@ func turnNeeds(p packages.Package) (list []needs.RunnerNeed, known bool) {
 	return queue.NeedsOf(p.Needs.Runner, name), true
 }
 
-// machinesNow are the runners seen within queue.RunnerFresh of now, and all of them.
+// machinesNow are the runners seen within queue.RunnerFresh of now, and all of them: those
+// there for the caller it was read for.
 type machinesNow struct {
-	rows, all []queue.Runner
+	*machineView
+	near, all []queue.Runner
 	now       time.Time
 }
 
 func (m machinesNow) place(list []needs.RunnerNeed) queue.Placement {
-	return queue.PlaceTurn(list, "", m.rows, m.now)
+	return queue.PlaceTurn(list, "", m.near, m.now)
 }
 
 // lacks says that no machine of m has n, and how to get it, in the package's own
@@ -245,7 +270,7 @@ func (m machinesNow) place(list []needs.RunnerNeed) queue.Placement {
 // has joined and never ran, it says that instead (queue.NotRunning).
 func (m machinesNow) lacks(n needs.RunnerNeed, named bool) string {
 	goos := ""
-	for i, r := range m.rows {
+	for i, r := range m.near {
 		if !named {
 			break
 		}
@@ -263,7 +288,7 @@ func (m machinesNow) lacks(n needs.RunnerNeed, named bool) string {
 		why = "no connected machine has " + n.What()
 	}
 	if off := queue.NotRunning([]needs.RunnerNeed{n}, m.all, m.now, named); off != "" {
-		if len(m.rows) == 0 {
+		if len(m.near) == 0 {
 			return off
 		}
 		return why + ". " + off
@@ -278,23 +303,30 @@ func (m machinesNow) lacks(n needs.RunnerNeed, named bool) string {
 	return why
 }
 
-// onRunners reads the runners seen within queue.RunnerFresh: once, when first
-// asked for, and it waits for no report.
-func (a *API) onRunners() func() (machinesNow, error) {
+// onRunners reads the runners there for c, and those seen within queue.RunnerFresh: once,
+// when first asked for, and it waits for no report.
+func (a *API) onRunners(c *caller) func() (machinesNow, error) {
 	return sync.OnceValues(func() (machinesNow, error) {
 		m := machinesNow{now: a.cfg.Now()}
 		if a.cfg.Queue == nil {
 			return m, nil
 		}
 		all, err := a.cfg.Queue.Runners(queue.DefaultTeam)
-		m.rows, m.all = queue.Connected(all, m.now), all
-		return m, err
+		if err != nil {
+			return m, err
+		}
+		if m.machineView, err = a.machinesFor(c, "listRunners"); err != nil {
+			return m, err
+		}
+		m.all = m.rows(all)
+		m.near = queue.Connected(m.all, m.now)
+		return m, c.failed()
 	})
 }
 
 // integrationNeeds is needsNow of rec, kept, by the package that makes it.
 func (a *API) integrationNeeds(c *caller, rec integration.Record) string {
 	p, _ := a.cfg.Packages.Get(packages.KindIntegration, rec.Name)
-	_, why := a.needsNow(c, p, &rec, a.onRunners())
+	_, why := a.needsNow(c, p, &rec, a.onRunners(c))
 	return why
 }

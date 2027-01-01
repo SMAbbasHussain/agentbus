@@ -230,6 +230,9 @@ func (r *eventReader) walk(v reflect.Value, action, at string) bool {
 			continue
 		}
 		kind, by, leave := named(f)
+		if kind == "machine" { // left out as the answer is written (tell), or the event (hideBy)
+			continue
+		}
 		reads := func(x reflect.Value) bool { return r.all || r.reads(f, x, action) }
 		ok := true
 		switch {
@@ -264,6 +267,7 @@ func (r *eventReader) walk(v reflect.Value, action, at string) bool {
 			}
 		}
 		if ok {
+			r.hideOrigin(f, in, at)
 			continue
 		}
 		if !leave {
@@ -330,7 +334,8 @@ func (r *eventReader) readsBy(by *event.By) bool {
 }
 
 // hideBy takes out of v, a struct or a pointer to one, each by at any depth the
-// caller may not be told (readsBy); r.sent says which, by its path from v.
+// caller may not be told (readsBy), and of each origin and from what it may not
+// (origin.go), and each machine that is not there for it (machines.go); r.sent says which, by its path from v.
 func (r *eventReader) hideBy(v reflect.Value, at string) {
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
@@ -350,6 +355,12 @@ func (r *eventReader) hideBy(v reflect.Value, at string) {
 				in.SetZero()
 				r.sent[at+jsonName(f)] = nil
 			}
+		case namesMachine(f):
+			if !r.machine(in.String()) {
+				in.SetZero()
+				r.sent[at+jsonName(f)] = nil
+			}
+		case r.hideOrigin(f, in, at):
 		case f.Anonymous && jsonName(f) == "":
 			r.hideBy(in, at)
 		default:
@@ -362,7 +373,7 @@ func (r *eventReader) hideBy(v reflect.Value, at string) {
 // by the run. automation and agent are of a name alone, which may be used again: what
 // goes with the name is never tagged so (TestEveryNameSaysWhatItNames). An agent told by
 // its id is of a field typed ids.AgentID, and is asked by that.
-var nameKinds = []string{"session", "turn", "run", "ran", "automation", "agent", "key", "folder", "workspace"}
+var nameKinds = []string{"session", "turn", "run", "ran", "automation", "agent", "key", "folder", "workspace", "machine"}
 
 // kept is what decides who is told a reason that was kept: who wrote it (nil: before
 // 0.7.6, AgentBus), and the key the run or the start acted with and its automation,
@@ -394,6 +405,9 @@ func (r *eventReader) reason(text string, k kept) string {
 	if k.of != nil && k.of.Author == event.ErrorAgentBus && told[k.of.Kind] != "" {
 		why = k.of.Kind
 	}
+	if r.c.namesTree() && !r.all && queue.NamesRemoved(text) {
+		text = queue.UnnamedRemoved(text) // which machine it was is not kept with a reason
+	}
 	if text == "" || r.all || k.key != "" && (k.key == ownKey(r.c) || (k.automation == "" || r.c.readsAdded(k.automation)) && r.key(k.key, "")) {
 		return text
 	}
@@ -415,6 +429,8 @@ func (r *eventReader) names(kind, value, action string) bool {
 		return r.automation(value)
 	case "agent":
 		return r.c.readsAgentName(value, false)
+	case "machine":
+		return r.machine(value)
 	case "key": // the caller's own it knows
 		return value == ownKey(r.c) || r.key(value, "")
 	}
