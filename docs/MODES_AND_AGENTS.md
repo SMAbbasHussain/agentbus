@@ -358,11 +358,13 @@ and read what they reply.
 ## More machines
 
 Agents can also run on other machines (early, lightly tested): start `agentbus up -listen 0.0.0.0`,
-then see `agentbus join --help` on the other machine.
+open Machines in the cockpit and press **+ New**. It shows one command, with a code in it. Run it on
+the other machine: it adds the machine and runs its runner. See `agentbus join --help`.
 
 ## The sign-in link
 
-`agentbus up` prints a sign-in link, `http://127.0.0.1:8787/?t=…`, and `-open` also opens it. The
+`agentbus up` prints a sign-in link, `http://127.0.0.1:8787/?t=…`, and `-open` also opens it. With
+`-url https://control.example`, behind a proxy, the link starts with that address instead. The
 link works once, for 10 minutes. For a new one, run `agentbus open` in another terminal: it opens a
 new link for the running `up`, with no restart (`-print` only prints it). It needs no key, so it
 is also the way back in if you revoke every key. It asks `up` through a socket in the data

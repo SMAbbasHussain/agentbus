@@ -1373,6 +1373,9 @@ func TestEveryWriteRouteRefusesRevokedKeyAtHandlerEntry(t *testing.T) {
 				return
 			}
 			gone := makeKeyAs(t, e, token, "rev-"+rt.op)
+			if rt.res == policy.Machine { // its own, so the door passes it
+				giveMachine(t, e, strings.Split(tc.path, "/")[4], gone.ID)
+			}
 			var before string
 			rec := serveHooked(t, e, gone.Key, rt.method, tc.path, tc.body, tc.hdrs, func() {
 				if code, raw := with(t, e, token, "DELETE", "/api/v0/keys/"+gone.ID, ""); code != http.StatusNoContent {
@@ -1423,6 +1426,9 @@ func TestEveryWriteRouteRefusesRevokedKeyAtHandlerEntry(t *testing.T) {
 			// Now run the exact same request with a live key to prove it reaches
 			// the real write and the revoked attempt did not mutate the target.
 			live := makeKeyAs(t, e, token, "live-"+rt.op)
+			if rt.res == policy.Machine {
+				giveMachine(t, e, strings.Split(tc.path, "/")[4], live.ID)
+			}
 			switch rt.op {
 			case "updateAgent", "removeAgent", "removeAutomation", "removeOn", "endSignIn": // the first key made what they name, or holds it
 				live.Key = token
@@ -1547,14 +1553,6 @@ func newWriteRoutes(t *testing.T) writeRoutes {
 		for _, k := range keys {
 			fmt.Fprintf(&b, "%s,", k.ID)
 		}
-		logins, err := e.q.PendingLogins(queue.DefaultTeam)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintf(&b, "|logins=%d:", len(logins))
-		for _, l := range logins {
-			fmt.Fprintf(&b, "%s,", l.ID)
-		}
 		runners, err := e.q.Runners(queue.DefaultTeam)
 		if err != nil {
 			t.Fatal(err)
@@ -1613,16 +1611,6 @@ func newWriteRoutes(t *testing.T) writeRoutes {
 		t.Fatal(err)
 	}
 	if _, err := e.q.SetLabelBy(queue.DefaultTeam, onlineRunner.MachineID(), "seeded", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// Seed pending logins for approve & refuse.
-	loginApprove, err := e.q.StartLogin(queue.DefaultTeam, "new-a", nil, queue.HashToken("tok-lgn-a"), "BCDFGHJK", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	loginRefuse, err := e.q.StartLogin(queue.DefaultTeam, "new-b", nil, queue.HashToken("tok-lgn-b"), "JKLMNPQR", nil)
-	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -1816,8 +1804,6 @@ func newWriteRoutes(t *testing.T) writeRoutes {
 		"POST /api/v0/integrations/{id}/http/{path}":      {path: "/api/v0/integrations/routes/http/repos/o/r/labels", body: `{}`},
 		"POST /api/v0/integrations/{id}/git/{path}":       {path: "/api/v0/integrations/routes/git/o/r.git/git-upload-pack", body: `0000`, hdrs: map[string]string{"Content-Type": "application/x-git-upload-pack-request"}},
 		"POST /api/v0/runners/codes":                      {path: "/api/v0/runners/codes"},
-		"POST /api/v0/runners/pending/{id}/approve":       {path: "/api/v0/runners/pending/" + loginApprove.ID + "/approve", body: `{"code":"BCDF-GHJK"}`},
-		"POST /api/v0/runners/pending/{id}/refuse":        {path: "/api/v0/runners/pending/" + loginRefuse.ID + "/refuse"},
 		"POST /api/v0/runners/{id}/remove":                {path: "/api/v0/runners/" + offlineRunner.MachineID() + "/remove"},
 		"PUT /api/v0/runners/{id}/turns-at-once": {
 			path: "/api/v0/runners/" + onlineRunner.MachineID() + "/turns-at-once",
@@ -1899,6 +1885,8 @@ func TestATurnRevokesItsOwnKeyAlone(t *testing.T) {
 	t.Parallel()
 	e := newJobsEnv(t)
 	e.api.cfg.Ping = time.Hour
+	// Both turns are made before the stream opens: it reads the grants as it runs.
+	grants := map[string]run.Grant{}
 	mk := func(name, tok string) (MadeKey, queue.Job) {
 		t.Helper()
 		k := makeKeyAs(t, e, token, name)
@@ -1909,12 +1897,12 @@ func TestATurnRevokesItsOwnKeyAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.api.cfg.RunnerTokens = fakeTurns(e.store, map[string]run.Grant{
-			tok: {Session: sid, Turn: j.Turn, Root: sid, InFolder: true},
-		})
+		grants[tok] = run.Grant{Session: sid, Turn: j.Turn, Root: sid, InFolder: true}
 		return k, j
 	}
 	one, _ := mk("own-1", "tok_http")
+	_, j := mk("own-2", "tok_mcp")
+	e.api.cfg.RunnerTokens = fakeTurns(e.store, grants)
 	req := e.req(t, "GET", "/api/v0/events", nil)
 	req.Header.Set("Authorization", "Bearer tok_http")
 	resp, err := http.DefaultClient.Do(req)
@@ -1936,7 +1924,6 @@ func TestATurnRevokesItsOwnKeyAlone(t *testing.T) {
 			break
 		}
 	}
-	_, j := mk("own-2", "tok_mcp")
 	turn := j.Turn
 	v := callAPI(t, e, "tok_mcp", "DELETE", "/api/v0/keys/"+j.Spec.AgentKey, "")
 	if dig(v, "result", "isError") == true || resultText(v) != "HTTP 204 No Content" {

@@ -3,6 +3,7 @@
 //	agentbus up [-listen 127.0.0.1:8787] [-origin http://localhost:5173] [-name NAME]
 //	agentbus server [-listen 127.0.0.1:8787]
 //	agentbus runner -server URL
+//	agentbus join URL
 //	agentbus version
 //
 // modes.go says what each mode runs. up starts one service on one address, 127.0.0.1:8787 unless -listen says
@@ -161,7 +162,19 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	// join is the documented name (0.6.11); login, its name before, does
 	// the same.
 	if args[0] == "join" || args[0] == "login" {
-		return runLogin(args[1:], runnerRoot, stdout, stderr, systemLogin(getenv))
+		d := systemLogin(getenv, runnerRoot)
+		d.goOn = func(root string, runArgs []string) int {
+			// No agent the runner starts has the join code in its environment.
+			_ = os.Unsetenv(joinCodeEnv)
+			// As agentbus runner started by hand on that folder.
+			return run(runArgs, func(k string) string {
+				if k == runnerHomeEnv {
+					return root
+				}
+				return getenv(k)
+			}, stdout, stderr)
+		}
+		return runLogin(args[1:], runnerRoot, stdout, stderr, d)
 	}
 	if args[0] == "open" {
 		return runOpen(args[1:], home, getenv, stdout, stderr)
@@ -179,6 +192,16 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	}
 	switch c.mode {
 	case modeRunner:
+		if getenv(runnerHomeEnv) == "" && getenv(builtinEnv) == "" {
+			// A control of its own folder (controlfolder.go); up's built-in
+			// runner keeps the one up gave it.
+			r, err := controlFolder(context.Background(), askClient(), runnerRoot, c.server, false)
+			if err != nil {
+				own.Print(err)
+				return 1
+			}
+			runnerRoot = r
+		}
 		// A runner keeps its own files in state/ and its turns' in work/.
 		real, err := realRunnerFolder(runnerRoot)
 		if err != nil {
@@ -356,8 +379,12 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		// One line: a runner has nothing for the person to do at start. A
 		// turn it cannot run (no network control here, say) says why itself.
 		own.Printf("runner ready, taking jobs from %s", c.server)
+	case svc.loopback && svc.url != "":
+		own.Printf("listening on http://%s, data folder %s; people and machines open it at %s", svc.addr, home, svc.url)
 	case svc.loopback:
 		own.Printf("listening on http://%s, data folder %s", svc.addr, home)
+	case svc.url != "":
+		own.Printf("listening on http://%s, data folder %s; reachable from the network; API keys guard the API; no HTTPS here; people and machines open it at %s", svc.shown, home, svc.url)
 	default:
 		own.Printf("listening on http://%s, data folder %s; reachable from the network; API keys guard the API; no HTTPS", svc.shown, home)
 	}
@@ -375,11 +402,14 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	case c.mode == modeRunner:
 	case !packed:
 		// No cockpit to sign in to: no code is made.
-		fmt.Fprintf(stdout, "\n%s\n\n", notPackedLine(svc.addr))
+		fmt.Fprintf(stdout, "\n%s\n\n", notPackedLine(svc.linkBase()))
+		if svc.everyAddress() {
+			fmt.Fprint(stdout, everyAddressLine(svc.linkBase()))
+		}
 	default:
 		// The cockpit's one-time sign-in link: printed, never the token.
-		link := signInLink(svc.addr, svc.api.NewSignInCode())
-		fmt.Fprint(stdout, signInLines(link))
+		link := signInLink(svc.linkBase(), svc.api.NewSignInCode())
+		fmt.Fprint(stdout, signInLines(link, svc.everyAddress()))
 		if c.mode == modeUp && !c.noOpen {
 			openBrowser(home, link, getenv)
 		}
@@ -417,6 +447,10 @@ type config struct {
 	listen string
 	origin string
 	hosts  []string // more names the API answers to on loopback (-host)
+	// url is the address people and other machines open control by (-url),
+	// such as https://control.example behind a proxy; empty when none was
+	// given (api.Config.URL).
+	url string
 	// home is this part's own folder: control's data folder for up and
 	// server, the state/ half of the runner's own folder for a runner.
 	home string
@@ -617,6 +651,7 @@ type service struct {
 	addr     string // the address listened on
 	shown    string // -listen with its port filled in: Go reports 0.0.0.0 as [::]
 	loopback bool   // addr is 127.0.0.1 or [::1]
+	url      string // config.url: the address people open control by, or empty
 	srv      *http.Server
 	gws      []*gateway.Gateway
 	api      *api.API
@@ -676,6 +711,9 @@ func start(c config) (*service, error) {
 	}
 	if err := checkOrigin(c.origin); err != nil {
 		return nil, err
+	}
+	if c.url != "" && !api.CheckURL(c.url) {
+		return nil, errors.New("-url " + api.URLRule)
 	}
 	// Before anything is written: first whether the data folder is from before
 	// 0.7.6, whose own steps come before the record's (upgraded). Then this
@@ -767,7 +805,7 @@ func start(c config) (*service, error) {
 	// The enrollment token adds the built-in runner of agentbus up, and no
 	// other: it is made new at each start, kept in memory and never written,
 	// so no other machine can hold it. Every other machine joins by agentbus
-	// login, which the person approves; a runner has no token of this kind.
+	// join, with a code made for it; a runner has no token of this kind.
 	var enrollToken string
 	switch {
 	case c.hasQueue():
@@ -961,7 +999,7 @@ func start(c config) (*service, error) {
 		for _, p := range harness.Providers {
 			relay[relayProvider(p.Name)] = relayed(jobs.Upstream{URL: c.providerURL(p), Access: p.Name, Key: modelKey(p.Key, "", p.KeyLabel)}, chatcompletions.Adapter{})
 		}
-		js, err := jobs.New(jobs.Config{Queue: q, TurnKeys: turnKeys, EnrollToken: enrollToken, Version: build(debug.ReadBuildInfo()).Version,
+		js, err := jobs.New(jobs.Config{Queue: q, TurnKeys: turnKeys, EnrollToken: enrollToken, Version: build(debug.ReadBuildInfo()).Version, Control: jobs.ControlID(st.Owner()),
 			Heartbeat: c.heartbeat, ProbeEvery: c.probeEvery, Agents: saved, Packages: pkgs, Settings: cfgStore,
 			Record: st, History: st, Relay: relay, Secrets: secrets, TakeHold: holdTake(c.takeHold, c.logf)})
 		if err != nil {
@@ -1177,7 +1215,7 @@ func start(c config) (*service, error) {
 		keys = q
 	}
 	acfg := api.Config{Store: st, Keys: keys, Port: port, AnyHost: !loopback,
-		BaseURL: baseURL, Origin: c.origin, Hosts: c.hosts, Getenv: c.getenvOr(), Build: build(debug.ReadBuildInfo()),
+		BaseURL: baseURL, URL: c.url, Origin: c.origin, Hosts: c.hosts, Getenv: c.getenvOr(), Build: build(debug.ReadBuildInfo()),
 		Queue: q, Jobs: runnerJobs, Engine: eng, TurnWait: c.turnWait, Agents: saved, Settings: cfgStore,
 		Tools: toolReg, Packages: pkgs, Logf: svcLog.Printf}
 	if q != nil {
@@ -1390,7 +1428,7 @@ func start(c config) (*service, error) {
 		orChat.SetRewriter(chatReplay)
 	}
 	host, _, _ := net.SplitHostPort(c.listen)
-	s := &service{userHome: c.userHome, hist: hist, replays: []*replay.Replayer{claudeReplay, codexReplay, chatReplay}, addr: addr, shown: net.JoinHostPort(host, port), loopback: loopback, gws: append(gws, relayGws...), api: a, eng: eng, store: st, jobsSrv: runnerJobs,
+	s := &service{userHome: c.userHome, hist: hist, replays: []*replay.Replayer{claudeReplay, codexReplay, chatReplay}, addr: addr, shown: net.JoinHostPort(host, port), loopback: loopback, url: c.url, gws: append(gws, relayGws...), api: a, eng: eng, store: st, jobsSrv: runnerJobs,
 		queue: q, saved: saved, remote: remote, settings: cfgStore, sdb: sdb, folders: fr, log: svcLog, notes: notes, gate: gate, versions: versions, done: make(chan error, 1),
 		newKey: newKey}
 	sdbHanded = true
@@ -1574,9 +1612,6 @@ func (s *service) sweep(svcLog *logfile.Log, name func(string) string) {
 					for _, r := range gone {
 						svcLog.Printf("runner.gone id=%s name=%q seen=%s", r.ID, r.Name, r.Seen.Format(time.RFC3339))
 					}
-					if _, err := s.queue.ExpireLogins(); err != nil {
-						svcLog.Printf("queue.logins_failed")
-					}
 				}
 				// Record that each ended turn job ended, AFTER the steps above
 				// that end jobs (Sweep expires leases; CloseLost writes a lost
@@ -1713,6 +1748,10 @@ func (s *service) startRunner(c config, self, enrollToken string, svcLog *logfil
 	}
 	if s.versions != nil {
 		s.versions.set(rn)
+	}
+	// Which control this folder is for, for the next start (controlfolder.go).
+	if err := markControl(c.home, rn.Control(), c.server); err != nil {
+		svcLog.Printf("runner.control_not_marked")
 	}
 	redact.Known.Pin(rn.Token())
 	if s.remote != nil {
@@ -2292,9 +2331,16 @@ func freshFolder(home string) bool {
 // notPackedLine is what a source build prints instead of a sign-in link.
 // Release binaries pack the cockpit; go install and go build do not, and get
 // the API only (#147). It ends with the one command that adds the cockpit.
-func notPackedLine(listen string) string {
-	return "The cockpit is not packed in this build: go install and go build serve the API only (its docs: http://" + linkHost(listen) + "/docs). To add the cockpit, install the release: " + installCommand
+func notPackedLine(base string) string {
+	return "The cockpit is not packed in this build: go install and go build serve the API only (its docs: " + base + "/docs). To add the cockpit, install the release: " + installCommand
 }
+
+// linkBase is the start of every link s prints (linkBase): its -url, or the
+// address it listens on.
+func (s *service) linkBase() string { return linkBase(s.addr, s.url) }
+
+// everyAddress says s listens on every address with no -url (everyAddress).
+func (s *service) everyAddress() bool { return everyAddress(s.addr, s.url) }
 
 // installCommand is the install script's one line, as the README gives it.
 const installCommand = "curl -fsSL https://raw.githubusercontent.com/staysup/agentbus/main/install.sh | sh"

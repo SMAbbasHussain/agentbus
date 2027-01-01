@@ -24,6 +24,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"reflect"
 	"regexp"
 	"slices"
@@ -68,6 +69,12 @@ type Config struct {
 	// loopback address whenever the service listens on one.
 	// A run's session has the base URL BaseURL/s/<id>.
 	BaseURL string
+	// URL, when set, is the address people and other machines reach the
+	// service by, as the person gave it (agentbus up or server -url), such
+	// as https://control.example behind a proxy: a clean origin (CheckURL).
+	// Its host passes the Host check, and the origin itself the sign-in's
+	// Origin check (address.go). Empty: none was given.
+	URL string
 	// Origin, when set, is the one cross-origin caller allowed, such as
 	// http://localhost:5173. Empty allows every origin. See ServeHTTP.
 	Origin string
@@ -167,6 +174,10 @@ type API struct {
 	cfg   Config
 	token [32]byte
 	hosts []string
+	// own is Config.URL parsed, and publicOrigin the same as text; nil
+	// and empty when none was given (address.go).
+	own          *url.URL
+	publicOrigin string
 	// activityPage, when set, is the events a page of buildActivity reads
 	// in place of activityPageLimit. Only a test sets it.
 	activityPage int
@@ -248,6 +259,9 @@ func New(cfg Config) (*API, error) {
 			return nil, errors.New("api: a host is a name, without a port")
 		}
 	}
+	if cfg.URL != "" && !CheckURL(cfg.URL) {
+		return nil, errors.New("api: the URL " + URLRule)
+	}
 	if err := checkActions(routes, machineKinds); err != nil {
 		return nil, err
 	}
@@ -315,6 +329,10 @@ func New(cfg Config) (*API, error) {
 	a.syncIntegrations(cfg.Integrations.List())
 	for _, h := range cfg.Hosts {
 		a.hosts = append(a.hosts, h+":"+cfg.Port)
+	}
+	if cfg.URL != "" {
+		a.own, _ = url.Parse(cfg.URL)
+		a.publicOrigin = cfg.URL
 	}
 	return a, nil
 }
@@ -438,8 +456,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// browser, and its requests carry the attacker's name in Host. It only
 	// helps while the service is on loopback. On 0.0.0.0 any machine that
 	// reaches the address can send any Host it likes, and behind a port
-	// publish or a proxy the Host names an address the service cannot know.
-	// There the token on every API request is the guard, and a rebound page
+	// publish the Host names an address the service cannot know. Behind a
+	// proxy on this machine the service stays on loopback and is told the
+	// proxy's address (Config.URL), whose host then passes too (hostOK).
+	// On 0.0.0.0 the token on every API request is the guard, and a rebound page
 	// does not have it. The docs and the description need no token either
 	// way; they hold nothing of the person's.
 	if strings.HasPrefix(r.URL.Path, "/api/v0/runner/") || r.URL.Path == run.ToolPath {
@@ -448,10 +468,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the tool server too, for a turn's tool list (runner/toolnames.go).
 		w.Header().Set(jobs.ReplyHeader, jobs.ReplyControl)
 	}
-	if !a.cfg.AnyHost && !slices.Contains(a.hosts, r.Host) {
+	if !a.hostOK(r.Host) {
 		// Before anything else, and without Allow-Origin: a page reaching
 		// us through DNS rebinding learns nothing.
-		writeError(w, http.StatusForbidden, "the Host header must name this service on 127.0.0.1, localhost or [::1]")
+		writeError(w, http.StatusForbidden, hostRefused)
 		return
 	}
 	// The sign-in code's route takes no part in CORS: no page on another
@@ -462,8 +482,15 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A machine's request to join takes no token, so it takes no part in
 	// CORS either: no page on another origin may make one or read its reply.
-	if r.URL.Path == RunnerLoginPath {
-		a.runnerLogin(w, r)
+	if r.URL.Path == RunnerJoinPath {
+		a.runnerJoin(w, r)
+		return
+	}
+	// Where a machine joined before 0.8.1. Its own agentbus join reads a 404 as
+	// another release, and says to run the same one on both. The 401 a path that
+	// is no route gets without a token reads there as a wrong join code.
+	if r.URL.Path == "/api/v0/runner/login" {
+		writeError(w, http.StatusNotFound, "no such API path")
 		return
 	}
 	// CORS mainly guards cookies, and this API has none: every request
@@ -1125,7 +1152,7 @@ func checkIn(rt route) string {
 // its level (policy.Level), the level the vocabulary files its op under
 // (policy.ActionLevel), so no route is open or closed by an omission and
 // Decide reads the route as the table shows it; and that the resource type it
-// names is one of policy.ResourceTypes. A transport (perCall) is at read, and
+// names is one of policy.ResourceTypes, or a machine. A transport (perCall) is at read, and
 // each machine action's kind names its own action and level under the same
 // rule. The runner protocol's routes take a runner's own token, never a key,
 // and name neither.
@@ -1149,7 +1176,7 @@ func checkActions(table []route, kinds []machineKind) error {
 		if rt.perCall && rt.level != policy.Read {
 			return fmt.Errorf("api: %s %s carries calls of their own, so its level is read", rt.method, rt.path)
 		}
-		if rt.res != "" && !slices.Contains(policy.ResourceTypes, rt.res) {
+		if rt.res != "" && rt.res != policy.Machine && !slices.Contains(policy.ResourceTypes, rt.res) {
 			return fmt.Errorf("api: %s %s names %s, no type of resource", rt.method, rt.path, rt.res)
 		}
 	}

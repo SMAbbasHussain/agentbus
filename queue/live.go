@@ -208,18 +208,20 @@ func chainOf(db rowReader, team, key string) ([]policy.Link, error) {
 // first. A key's is its own and that of every key above it. A turn's is its
 // agent's key's: as it was when the turn started, while the turn runs, and
 // before that as it is now.
-func (q *Queue) Chain(team, ref string) ([]policy.Link, error) {
+func (q *Queue) Chain(team, ref string) ([]policy.Link, error) { return chainFor(q.rd, team, ref) }
+
+func chainFor(db rowReader, team, ref string) ([]policy.Link, error) {
 	if ref == "" || isKey(ref) {
-		return chainOf(q.rd, team, ref)
+		return chainOf(db, team, ref)
 	}
-	if chain, err := pinned(q.rd, team, ref); err != nil || len(chain) > 0 {
+	if chain, err := pinned(db, team, ref); err != nil || len(chain) > 0 {
 		return chain, err
 	}
-	key, err := keyOfTurn(q.rd, team, ref)
+	key, err := keyOfTurn(db, team, ref)
 	if err != nil {
 		return nil, err
 	}
-	return chainOf(q.rd, team, key)
+	return chainOf(db, team, key)
 }
 
 // pinned is the chain turn started with, while its attempt runs; none for a
@@ -297,6 +299,20 @@ func (q *Queue) onMayStart(team string, maker Maker, spec Spec) (string, error) 
 		return q.runs.Sends(maker, key, string(spec.Session))
 	}
 	return "", nil
+}
+
+// onMayHear is why an on of maker may not be told what a turn of session, the one it
+// watches, answered, or "": asked each time, with the key onMayStart asks with. An on
+// of nobody has no lines to ask by.
+func (q *Queue) onMayHear(team string, maker Maker, session string) (string, error) {
+	if maker.Ref() == "" || q.runs.Hears == nil {
+		return "", nil
+	}
+	key, err := actingKey(q.rd, team, maker.Ref())
+	if err != nil || key == "" {
+		return "", err
+	}
+	return q.runs.Hears(maker, key, session)
 }
 
 // agentMade is who made agent id: the key that made its own, which sees it and shares

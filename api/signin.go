@@ -33,7 +33,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -128,7 +127,7 @@ func (a *API) signIn(w http.ResponseWriter, r *http.Request) {
 		notAllowed(w, "POST")
 		return
 	}
-	if !sameOrigin(r) {
+	if !a.ownOrigin(r) {
 		writeError(w, http.StatusForbidden, "a sign-in code is taken only from this service's own address")
 		return
 	}
@@ -248,18 +247,18 @@ func signInLabel(ua string, now time.Time) string {
 	return cockpitLabel + ", " + day
 }
 
-// RunnerLoginPath is where a machine asks to join (agentbus join) and then
-// reads how its request stands. It takes no token, so ServeHTTP answers it
-// before its CORS step, as the sign-in code's route.
-const RunnerLoginPath = "/api/v0/runner/login"
+// RunnerJoinPath is where a machine asks which control this is, and joins it
+// with a code (agentbus join). It takes no API key and no runner's token, so
+// ServeHTTP answers it before its CORS step, as the sign-in code's route.
+const RunnerJoinPath = "/api/v0/runner/join"
 
-// runnerLogin answers RunnerLoginPath. Only a program asks to join
+// runnerJoin answers RunnerJoinPath. Only a program asks to join
 // (agentbus join, agentbus login), and a program sends no Origin and no
 // Sec-Fetch-Site: a request from any web page is refused, this service's own
 // pages too, since a page's origin proves nothing about its host where
-// control listens on an address other than loopback. A new sign-in is taken
-// only as application/json.
-func (a *API) runnerLogin(w http.ResponseWriter, r *http.Request) {
+// control listens on an address other than loopback. A machine joins only with
+// an application/json body.
+func (a *API) runnerJoin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if fromPage(r) {
 		writeError(w, http.StatusForbidden, "a machine asks to join only with agentbus join, not from a web page")
@@ -273,7 +272,7 @@ func (a *API) runnerLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !a.self(w, r) {
-		notAllowed(w, "GET, POST, DELETE")
+		notAllowed(w, "GET, POST")
 	}
 }
 
@@ -285,24 +284,6 @@ func fromPage(r *http.Request) bool {
 		return true
 	}
 	return r.Header.Get("Origin") != ""
-}
-
-// sameOrigin reports whether r comes from a page on this service's own
-// address, or from no page at all (a program on this machine sends no
-// Origin). A browser sends Origin on every POST, and Sec-Fetch-Site too.
-func sameOrigin(r *http.Request) bool {
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		return false
-	}
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" {
-		return false
-	}
-	return strings.EqualFold(u.Host, r.Host)
 }
 
 // Public reports whether ServeHTTP answers r without a token: the docs and
