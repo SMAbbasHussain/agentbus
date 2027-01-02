@@ -389,24 +389,44 @@ func TestWriteTextsNeverThroughALink(t *testing.T) {
 	}
 }
 
-// TestWriteTextsReadOnlyFolders: folders the home made read-only, on the way
-// and at a file's place, stop nothing. A folder there is kept with what it
-// holds.
+// TestWriteTextsReadOnlyFolders: folders the home made read-only, the config
+// folder, one on the way and one at a file's place, stop nothing. A folder there
+// is kept with what it holds.
 func TestWriteTextsReadOnlyFolders(t *testing.T) {
 	h := newTextHome(t)
-	h.write(map[string]string{"m/a.md": "v1"})
+	h.write(map[string]string{"m/a.md": "v1", "top.md": "v1", "gone.md": "v1"})
 	h.put("b.md/inside.md", "the agent's")
-	for _, d := range []string{"m", "b.md"} {
+	for _, d := range []string{"m", "b.md", "."} {
 		if err := os.Chmod(filepath.Join(h.home, ".claude", d), 0o500); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := h.turn(map[string]string{"m/a.md": "v2", "b.md": "v2"})
-	if len(p.Kept) != 1 || h.read("m/a.md") != "v2" || h.read("b.md") != "v2" {
-		t.Fatalf("kept %v, m/a.md %q, b.md %q", p.Kept, h.read("m/a.md"), h.read("b.md"))
+	p := h.turn(map[string]string{"m/a.md": "v2", "b.md": "v2", "top.md": "v2"})
+	if len(p.Kept) != 1 || h.read("m/a.md") != "v2" || h.read("b.md") != "v2" || h.read("top.md") != "v2" {
+		t.Fatalf("kept %v, m/a.md %q, b.md %q, top.md %q", p.Kept, h.read("m/a.md"), h.read("b.md"), h.read("top.md"))
+	}
+	if _, err := os.Lstat(filepath.Join(h.home, ".claude", "gone.md")); err == nil {
+		t.Error("a file control no longer has is still there")
 	}
 	if b, err := os.ReadFile(filepath.Join(h.home, p.Kept[0], "inside.md")); err != nil || string(b) != "the agent's" {
 		t.Errorf("what the folder held: %q %v", b, err)
+	}
+}
+
+// TestWriteTextsStoppedHalfway: a start stopped before it has written a file claims
+// nothing. A file that was there with the very text control has is not the runner's
+// then, and stays when control takes the text out.
+func TestWriteTextsStoppedHalfway(t *testing.T) {
+	h := newTextHome(t)
+	h.put("a.md", "same")
+	func() {
+		defer func() { swap = swapNames; _ = recover() }()
+		swap = func(int, string, int, string) error { panic("stopped") }
+		_, _ = WriteTexts(h.home, ".claude", h.record, map[string]string{"a.md": "same"}, removeAll)
+		t.Fatal("the start was not stopped")
+	}()
+	if h.write(nil); h.read("a.md") != "same" {
+		t.Errorf("a file the runner never wrote: %q", h.read("a.md"))
 	}
 }
 
@@ -422,7 +442,9 @@ func TestCheckTexts(t *testing.T) {
 			t.Errorf("%q: %s", p, why)
 		}
 	}
-	for _, two := range [][2]string{{"CLAUDE.md", "claude.md"}, {"a.md", "a.md/b.md"}, {"A.md", "a.md/c/b.md"}} {
+	for _, two := range [][2]string{{"CLAUDE.md", "claude.md"}, {"a.md", "a.md/b.md"}, {"A.md", "a.md/c/b.md"},
+		{"caf\u00e9.md", "cafe\u0301.md"}, {"CAF\u00c9.md", "cafe\u0301.md"}, {"caf\u00e9.md", "cafe\u0301.md/b.md"},
+		{"\u03c3.md", "\u03c2.md"}, {"S.md", "\u017f.md"}, {"\u03a3.md", "\u03c2.md/b.md"}} {
 		if CheckTexts(map[string]string{two[0]: "x", two[1]: "x"}) == "" {
 			t.Errorf("%v passed together", two)
 		}

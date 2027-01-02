@@ -25,6 +25,9 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // MaxTexts bounds an agent's memory files in number, and MaxTextBytes
@@ -53,8 +56,7 @@ func (e *TextsError) Error() string { return "the agent's memory files could not
 // "": at most MaxTexts, MaxTextBytes of text in all, each named by a
 // relative path with forward slashes that ends in .md, holds no "..", "."
 // or empty part and starts no part with a dot, at most 200 bytes. No two may
-// need one place: a path twice but for its letters' case, which a Mac's disk
-// takes for one, or a file that is another's folder.
+// need one place (place), nor may a file be another's folder.
 func CheckTexts(texts map[string]string) string {
 	if len(texts) > MaxTexts {
 		return "memory holds at most 20 files"
@@ -74,10 +76,10 @@ func CheckTexts(texts map[string]string) string {
 	}
 	files := map[string]bool{}
 	for p := range texts {
-		if files[strings.ToLower(p)] {
-			return "two memory files have one path, but for the case of its letters"
+		if files[place(p)] {
+			return "two memory files have one path, but for the case of its letters or how their accents are stored"
 		}
-		files[strings.ToLower(p)] = true
+		files[place(p)] = true
 	}
 	for p := range files {
 		for d := path.Dir(p); d != "."; d = path.Dir(d) {
@@ -87,6 +89,14 @@ func CheckTexts(texts map[string]string) string {
 		}
 	}
 	return ""
+}
+
+// place is what paths that one disk may take for one file have in common: Unicode's
+// full case folding and one form of each accent, so S.md is ſ.md, σ.md is ς.md, and
+// an é is one letter or two. A disk may hold two of them apart; they are refused all
+// the same, so an agent's files are the same on every machine.
+func place(p string) string {
+	return norm.NFC.String(cases.Fold().String(norm.NFD.String(p)))
 }
 
 // textPathWhy says what is wrong with p as a memory file's path, or "".
@@ -157,6 +167,10 @@ func WriteTexts(home, dir, record string, texts map[string]string, remove func(r
 	for p, text := range texts {
 		w.want[filepath.Join(dir, p)] = hashOf([]byte(text))
 	}
+	// The files first, the record after: it names only what was written, so what was
+	// in the home before is never taken for the runner's. Stopped between the two, a
+	// file the runner wrote is not known as its own: taken out on control, it stays
+	// in the home.
 	why := w.all(texts)
 	if now := formatTextRecord(w.ours); !bytes.Equal(now, b) {
 		if err := writeRecord(record, now); err != nil && why == "" {
@@ -376,13 +390,18 @@ func (w *textWriter) tidy(remove func(r *os.Root, name string) error) {
 }
 
 // blocked is the first link or file where a folder on the way from the config
-// folder to name belongs, or "".
+// folder to name belongs, or "". Each folder there, the config folder first, is
+// opened up (openUp) before anything in it is looked at.
 func (w *textWriter) blocked(name string) (string, error) {
 	rel, err := filepath.Rel(w.dir, filepath.Dir(name))
-	if err != nil || rel == "." {
+	if err != nil {
 		return "", err
 	}
 	at := w.dir
+	w.openUp(at)
+	if rel == "." {
+		return "", nil
+	}
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		at = filepath.Join(at, part)
 		fi, err := w.root.Lstat(at)

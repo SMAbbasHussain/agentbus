@@ -208,9 +208,34 @@ neither goes to another machine. A turn already running ends where it is. Remove
 the need, or give the machine the label, and the waiting turns run. What an agent
 with `needs` of its own needs is told only to a key that may read the agent.
 
-An agent's description is its role, up to 16 KiB. A Claude Code or
-Codex turn is told the whole role. OpenCode and Antigravity turns get no instructions (see Known
-limits below), so they do not get the role either.
+An agent's description is its role, up to 16 KiB, and a turn is told all of it. Before the role it is
+told the [rules](#rules-for-the-keys-below) of the keys above the agent's. A Claude Code or Codex turn
+gets both by the tool's own flag. OpenCode and Antigravity have no such flag, so their turns get both at
+the head of the message, before your words. So does a Codex turn when your `config.toml` sets
+`developer_instructions`, or when the text is too long for the flag. In the record your prompt stays as
+you wrote it.
+
+What a turn is told in its message opens by saying that only these rules and this role hold now, in place
+of any told earlier. It says so too when the last rule was taken away.
+
+With `-replay=false` Claude Code and Codex resume a conversation themselves. Each turn is then told
+everything again in the same way, because the tool can lose it, for example when it compacts the
+conversation. While the tool still holds what the conversation began with, it ignores the flag. So it
+resumes only while nothing of that changed: the rules, the role, the names of the agent's memory files,
+where it works, and the folder's `AGENTS.md` where AgentBus gives it (Claude Code, in a folder that has a
+`CLAUDE.md` too). After a change, the next turn starts a new conversation with the earlier turns as text:
+your messages and the final replies, without the tool calls. That text also holds what came before a
+`/clear`.
+
+A conversation begun in a terminal always goes on by the tool's resume, and is told its rules and role in
+each message.
+
+Antigravity runs a message that starts with `/` as its own command, and text before it would stop that.
+So with no rules, such a turn goes without its role. So does one whose prompt leaves no room for the
+role. The turn's `turn.started` says so in `unkept`, and that the model was not told that earlier rules
+have ended. Under rules the turn is always told them, and the line is then plain text to the tool. When
+Claude Code resumes a conversation for such a line, it is not told who asked, and `unkept` says so. Where
+it is told in its messages, as in a session begun in a terminal, the rule for Antigravity holds for it too.
 
 ## What limits an agent
 
@@ -311,7 +336,7 @@ guide says what each one means.
 | Can ask other agents, run_command | yes | yes | yes | yes | no |
 | Can be the reviewer (asked with ask_agent) | yes | yes | yes | yes | no: it has no model to read a turn |
 | Turned off by AgentBus | its own subagents and agent messaging: it asks with `ask_agent` | its own subagents, ChatGPT apps and plugins | its own subagents | nothing: it cannot turn off its own subagents | none |
-| Known limits | its Chrome browser does not run, since it needs the tool's own sign-in | runs read-only in a folder that holds AgentBus's own data folder, and cannot use run_command there | gets no instructions, only AgentBus's tools; with its own limits on, it runs without edits below a git repository's root, since OpenCode would edit the whole repository | gets no instructions, only AgentBus's tools; it cannot turn off its own subagents | runs one command line; an agent starts one with run_command, you with a "!" line |
+| Known limits | its Chrome browser does not run, since it needs the tool's own sign-in | runs read-only in a folder that holds AgentBus's own data folder, and cannot use run_command there | gets its rules and role in its message, not as instructions; with its own limits on, it runs without edits below a git repository's root, since OpenCode would edit the whole repository | gets its rules and role in its message, not as instructions; it cannot turn off its own subagents | runs one command line; an agent starts one with run_command, you with a "!" line |
 
 ## Logins and keys
 
@@ -473,6 +498,40 @@ automations. Your root key sees all of them. To share, name the thing on the key
 - `forbid startTurn` on a session holds where another key shares it. In a key's
   own sessions it does nothing: name the agent there.
 - On a key that did not make the thing, such a line only narrows.
+
+### Rules for the keys below
+
+A key can hold `rules`: a text for every agent below it, at any depth. Each of their turns is told
+the rules of every key above the agent's own, from the top down, and then the agent's role.
+
+```sh
+# the key's version, from GET /api/v0/keys/{id}
+curl -X PATCH -H "Authorization: Bearer $KEY" "$AGENTBUS/api/v0/keys/{id}" \
+  -d '{"version": 1, "rules": "Write plainly. Never push without my word."}'
+```
+
+- **Rules on your root key reach every key there is,** also one you gave to another person. To keep
+  rules to your own agents, make a key for them below the root and put the rules there.
+- They never apply to the key that holds them. That key changes them, or one above it. So no agent
+  changes the rules it is under. It can read them: `rules_above` in `GET /api/v0/keys/me`.
+- A change names the `version` it read. If the key changed since, it is refused with 409.
+- A change reaches each agent at its next turn. A Claude Code or Codex turn of an open session then
+  reads the whole conversation once without the vendor's prompt cache, since its start has changed.
+  Where the tool itself would resume the conversation (`-replay=false`), that turn gets the earlier turns
+  as text instead, once.
+- A key holds at most 16 KiB. One turn is told at most 64 KiB, its role included. Over that the turn
+  ends failed and says so. Nothing is cut.
+- OpenCode and Antigravity turns hold the rules in each message, so a long session with long rules
+  carries them once for every turn it still remembers. Keep rules short there.
+- Antigravity takes its message as one argument, and Linux allows 128 KiB for one. When the rules, the
+  role, the earlier turns and the prompt are longer, the turn ends failed and says it is the size.
+- **Put nothing secret in rules.** Whoever may read a session reads the rules its turns were told, also
+  one who may not read the key they came from.
+- A turn that reads your own home reads your own files there too, so a rule that stands in both is told
+  twice.
+
+The turn's `context.added` in the record holds the text it was told, with the id of the key each rule
+came from.
 
 **To let one key see all that another's tree holds,** put a line on the key that
 should see. `key_0123456789abcdef` is the id of Team A's key here. This auditor
